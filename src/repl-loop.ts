@@ -61,11 +61,21 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
         return
       }
 
-      // message_end 里的 assistant 文本/错误
+      // message_end：仅累积错误文本（正常正文已由 text_delta 缓冲，避免重复）
       if (line.type === "message_end") {
-        const text = extractAssistantDisplayText((line as { message?: unknown }).message)
-        if (text && !assistantTextBuffer.includes(text)) {
-          accumulateAssistantText(text.endsWith("\n") ? text : `${text}\n`)
+        const message = (line as { message?: unknown }).message as {
+          role?: string
+          errorMessage?: string
+          stopReason?: string
+        } | undefined
+        const isError =
+          message?.role === "assistant" &&
+          (Boolean(message.errorMessage) || message.stopReason === "error")
+        if (isError) {
+          const text = extractAssistantDisplayText(message)
+          if (text && !assistantTextBuffer.includes(text)) {
+            accumulateAssistantText(text.endsWith("\n") ? text : `${text}\n`)
+          }
         }
         return
       }
@@ -102,6 +112,9 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
 
   sendCommand = client.send
 
+  // pi 子进程是否仍在运行（退出后不可再 prompt）
+  let piAlive = true
+
   const releaseBusyWait = (reason: string, userMessage: string): void => {
     if (!isBusy) {
       return
@@ -118,7 +131,13 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
   })
 
   client.child.on("exit", () => {
-    releaseBusyWait("pi_exit_while_busy", "[pi 进程已退出]")
+    piAlive = false
+    if (isBusy) {
+      releaseBusyWait("pi_exit_while_busy", "[pi 进程已退出]")
+    } else {
+      log("SYSTEM", "pi_exit", "pi process exited")
+      output.write("\n[pi 进程已退出，请重启 demo]\n\n")
+    }
   })
 
   client.send({ type: "get_state" })
@@ -144,6 +163,11 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
     const trimmed = line.trim()
 
     if (!trimmed) {
+      continue
+    }
+
+    if (!piAlive) {
+      output.write("[pi 未运行，请重启 demo]\n")
       continue
     }
 

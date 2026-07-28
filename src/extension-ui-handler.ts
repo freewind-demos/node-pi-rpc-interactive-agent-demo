@@ -5,14 +5,14 @@ import type { RpcLine } from "./pi-rpc-client.js"
 export function handleExtensionUiRequest(
   line: RpcLine,
   send: (payload: Record<string, unknown>) => void,
-  logUi: (detail: string) => void,
+  logUi: (detail: string | Record<string, unknown>) => void,
 ): boolean {
   if (line.type !== "extension_ui_request") {
     return false
   }
 
   const request = line as Extract<RpcLine, { type: "extension_ui_request" }>
-  logUi(JSON.stringify(request))
+  logUi(request as unknown as Record<string, unknown>)
 
   // confirm：demo 默认允许，避免阻塞
   if (request.method === "confirm") {
