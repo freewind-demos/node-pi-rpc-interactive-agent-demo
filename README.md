@@ -26,6 +26,7 @@ pnpm start
 ## 注意事项
 
 - 会调用真实 LLM，产生 API 费用
+- 若终端显示 `[错误] Connection error.`，说明 pi 配置的 LLM 后端不可达（日志里可见 `baseUrl`，如 `http://localhost:3000/v1`）
 - 扩展弹窗（confirm/select）demo 内自动应答，详情见日志
 - pi 子进程继承 `~/.pi/agent` 全局配置
 

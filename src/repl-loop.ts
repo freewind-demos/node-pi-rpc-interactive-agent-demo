@@ -4,6 +4,7 @@ import { stdin as input, stdout as output } from "node:process"
 import { createInteractionLogger } from "./interaction-logger.js"
 import { handleExtensionUiRequest } from "./extension-ui-handler.js"
 import { createPiRpcClient, type RpcLine } from "./pi-rpc-client.js"
+import { extractAssistantDisplayText, extractMessageUpdateText } from "./rpc-display.js"
 
 // 等待 agent 本轮完全 settled
 function waitForAgentSettled(): Promise<void> {
@@ -34,6 +35,21 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
   // send 引用延后赋值，供 onLine 回调使用
   let sendCommand: (payload: Record<string, unknown>) => void = () => {}
 
+  // 向终端追加 agent 输出（非流式块自动换行）
+  const appendAgentOutput = (text: string, asBlock = false): void => {
+    if (!text) {
+      return
+    }
+
+    if (asBlock && assistantTextBuffer && !assistantTextBuffer.endsWith("\n")) {
+      output.write("\n")
+      assistantTextBuffer += "\n"
+    }
+
+    output.write(text)
+    assistantTextBuffer += text
+  }
+
   const client = createPiRpcClient({
     cwd,
     log,
@@ -43,12 +59,42 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
         return
       }
 
-      // 流式文本增量
+      // 流式文本增量 / text_end
       if (line.type === "message_update") {
-        const event = line.assistantMessageEvent as { type?: string; delta?: string } | undefined
-        if (event?.type === "text_delta" && event.delta) {
-          output.write(event.delta)
-          assistantTextBuffer += event.delta
+        const chunk = extractMessageUpdateText(line.assistantMessageEvent)
+        if (chunk) {
+          appendAgentOutput(chunk)
+        }
+        return
+      }
+
+      // 非流式或错误回复：message_end 里带完整 message
+      if (line.type === "message_end") {
+        const text = extractAssistantDisplayText((line as { message?: unknown }).message)
+        if (text && !assistantTextBuffer.includes(text)) {
+          appendAgentOutput(text, true)
+        }
+        return
+      }
+
+      // 自动重试状态（LLM 连不上时会重试 3 次）
+      if (line.type === "auto_retry_start") {
+        const retry = line as { attempt?: number; maxAttempts?: number; errorMessage?: string; delayMs?: number }
+        const attempt = retry.attempt ?? "?"
+        const max = retry.maxAttempts ?? "?"
+        const err = retry.errorMessage ?? "unknown"
+        const delaySec = Math.round((retry.delayMs ?? 0) / 1000)
+        appendAgentOutput(`[重试 ${attempt}/${max}] ${err}（${delaySec}s 后）\n`, true)
+        return
+      }
+
+      if (line.type === "auto_retry_end") {
+        const retry = line as { success?: boolean; finalError?: string }
+        if (retry.success === false && retry.finalError) {
+          const msg = `[失败] ${retry.finalError}`
+          if (!assistantTextBuffer.includes(msg)) {
+            appendAgentOutput(`${msg}\n`, true)
+          }
         }
         return
       }
@@ -57,12 +103,15 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
       if (line.type === "agent_settled") {
         if (assistantTextBuffer.trim()) {
           log("AGENT_TEXT", "aggregated", assistantTextBuffer)
+        } else {
+          appendAgentOutput("(agent 无文本回复，请查看日志)\n", true)
+          log("AGENT_TEXT", "empty", "no text in this turn")
         }
         assistantTextBuffer = ""
         isBusy = false
         settleResolver?.()
         settleResolver = null
-        output.write("\n\n")
+        output.write("\n")
         return
       }
 
