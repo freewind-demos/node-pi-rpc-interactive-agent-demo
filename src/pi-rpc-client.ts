@@ -28,7 +28,7 @@ export type RpcLine =
   | { type: string; [key: string]: unknown }
 
 // 日志回调类型
-type LogFn = (direction: LogDirection, kind: string, content: string) => void
+type LogFn = (direction: LogDirection, kind: string, content: string | Record<string, unknown>) => void
 
 // 事件监听器类型
 export type RpcEventListener = (line: RpcLine) => void
@@ -96,7 +96,7 @@ export function createPiRpcClient(options: {
         options.onLine(parsed)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        options.log("SYSTEM", "parse_error", `${message} | raw=${line}`)
+        options.log("SYSTEM", "parse_error", { message, raw: line })
       }
     }
   })
@@ -123,7 +123,7 @@ export function createPiRpcClient(options: {
       options.onLine(parsed)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      options.log("SYSTEM", "parse_error", `${message} | raw=${line}`)
+      options.log("SYSTEM", "parse_error", { message, raw: line })
     }
   })
 
@@ -140,7 +140,7 @@ export function createPiRpcClient(options: {
     requestSeq += 1
     const withId = payload.id ? payload : { ...payload, id: `req-${requestSeq}` }
     const line = `${JSON.stringify(withId)}\n`
-    options.log("RPC_OUT", String(withId.type ?? "unknown"), line.trim())
+    options.log("RPC_OUT", String(withId.type ?? "unknown"), withId)
     child.stdin.write(line)
   }
 

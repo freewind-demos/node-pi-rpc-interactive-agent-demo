@@ -1,4 +1,4 @@
-// 交互 REPL：读用户输入，经 RPC 发给 pi，流式显示回复
+// 交互 REPL：读用户输入，经 RPC 发给 pi；终端只显示最终回复，事件全写日志
 import * as readline from "node:readline/promises"
 import { stdin as input, stdout as output } from "node:process"
 import { createInteractionLogger } from "./interaction-logger.js"
@@ -16,10 +16,10 @@ function waitForAgentSettled(): Promise<void> {
 // settled 回调，由 RPC 事件触发
 let settleResolver: (() => void) | null = null
 
-// 当前是否在等待 agent 回复（禁止并发 prompt）
+// 当前是否在等待 agent 回复
 let isBusy = false
 
-// 本轮 assistant 文本缓冲，用于日志聚合
+// 本轮 assistant 文本缓冲（仅 settled 时一次性输出）
 let assistantTextBuffer = ""
 
 // 启动 REPL 主循环
@@ -29,24 +29,17 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
   log("SYSTEM", "start", `log_file=${filePath} cwd=${cwd}`)
 
   output.write("Pi Agent RPC 交互 Demo\n")
-  output.write("直接 wrap pi --mode rpc，输入回车发送，Ctrl+C 退出\n")
+  output.write("wrap pi --mode rpc；终端仅显示最终回复；事件以多行 JSON 写入日志\n")
   output.write(`日志: ${filePath}\n\n`)
 
   // send 引用延后赋值，供 onLine 回调使用
   let sendCommand: (payload: Record<string, unknown>) => void = () => {}
 
-  // 向终端追加 agent 输出（非流式块自动换行）
-  const appendAgentOutput = (text: string, asBlock = false): void => {
+  // 静默累积 assistant 文本，不刷到终端
+  const accumulateAssistantText = (text: string): void => {
     if (!text) {
       return
     }
-
-    if (asBlock && assistantTextBuffer && !assistantTextBuffer.endsWith("\n")) {
-      output.write("\n")
-      assistantTextBuffer += "\n"
-    }
-
-    output.write(text)
     assistantTextBuffer += text
   }
 
@@ -59,52 +52,32 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
         return
       }
 
-      // 流式文本增量 / text_end
+      // 流式文本：只缓冲，不显示
       if (line.type === "message_update") {
         const chunk = extractMessageUpdateText(line.assistantMessageEvent)
         if (chunk) {
-          appendAgentOutput(chunk)
+          accumulateAssistantText(chunk)
         }
         return
       }
 
-      // 非流式或错误回复：message_end 里带完整 message
+      // message_end 里的 assistant 文本/错误
       if (line.type === "message_end") {
         const text = extractAssistantDisplayText((line as { message?: unknown }).message)
         if (text && !assistantTextBuffer.includes(text)) {
-          appendAgentOutput(text, true)
+          accumulateAssistantText(text.endsWith("\n") ? text : `${text}\n`)
         }
         return
       }
 
-      // 自动重试状态（LLM 连不上时会重试 3 次）
-      if (line.type === "auto_retry_start") {
-        const retry = line as { attempt?: number; maxAttempts?: number; errorMessage?: string; delayMs?: number }
-        const attempt = retry.attempt ?? "?"
-        const max = retry.maxAttempts ?? "?"
-        const err = retry.errorMessage ?? "unknown"
-        const delaySec = Math.round((retry.delayMs ?? 0) / 1000)
-        appendAgentOutput(`[重试 ${attempt}/${max}] ${err}（${delaySec}s 后）\n`, true)
-        return
-      }
-
-      if (line.type === "auto_retry_end") {
-        const retry = line as { success?: boolean; finalError?: string }
-        if (retry.success === false && retry.finalError) {
-          const msg = `[失败] ${retry.finalError}`
-          if (!assistantTextBuffer.includes(msg)) {
-            appendAgentOutput(`${msg}\n`, true)
-          }
-        }
-        return
-      }
-
-      // 一轮 agent 完全结束
+      // 一轮 agent 完全结束：此时才输出到终端
       if (line.type === "agent_settled") {
-        if (assistantTextBuffer.trim()) {
-          log("AGENT_TEXT", "aggregated", assistantTextBuffer)
+        const finalText = assistantTextBuffer.trim()
+        if (finalText) {
+          output.write(`${finalText}\n`)
+          log("AGENT_TEXT", "final", finalText)
         } else {
-          appendAgentOutput("(agent 无文本回复，请查看日志)\n", true)
+          output.write("(无文本回复，详见日志)\n")
           log("AGENT_TEXT", "empty", "no text in this turn")
         }
         assistantTextBuffer = ""
@@ -115,10 +88,10 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
         return
       }
 
-      // prompt 被拒绝等错误
+      // prompt 被拒绝：终端提示错误
       if (line.type === "response" && line.success === false) {
         const err = String(line.error ?? "unknown error")
-        output.write(`\n[错误] ${err}\n\n`)
+        output.write(`[错误] ${err}\n\n`)
         log("SYSTEM", "rpc_error", err)
         isBusy = false
         settleResolver?.()
@@ -133,14 +106,13 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
     if (!isBusy) {
       return
     }
-    log("SYSTEM", reason, "released wait")
+    log("SYSTEM", reason, userMessage)
     isBusy = false
     settleResolver?.()
     settleResolver = null
     output.write(`\n${userMessage}\n\n`)
   }
 
-  // pi 启动失败或异常退出时解除等待，避免 REPL 永久卡住
   client.child.on("error", (error) => {
     releaseBusyWait("pi_error_while_busy", `[pi 进程错误] ${error.message}`)
   })
@@ -149,7 +121,6 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
     releaseBusyWait("pi_exit_while_busy", "[pi 进程已退出]")
   })
 
-  // 查询初始状态，确认 pi 已就绪
   client.send({ type: "get_state" })
 
   const rl = readline.createInterface({ input, output, terminal: true })
@@ -166,7 +137,7 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
 
   while (true) {
     if (isBusy) {
-      output.write("[等待 agent 回复中…]\n")
+      output.write("[等待 pi 回复中…]\n")
     }
 
     const line = await rl.question("你> ")
@@ -182,7 +153,6 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
     isBusy = true
     assistantTextBuffer = ""
 
-    // 先注册 settled 等待，再发 prompt，避免竞态丢事件
     const settledPromise = waitForAgentSettled()
     client.send({ type: "prompt", message: trimmed })
     await settledPromise
