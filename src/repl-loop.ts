@@ -177,7 +177,7 @@ export async function runReplLoop(cwd: string, logsDir: string): Promise<void> {
     }
 
     log("USER_IN", "prompt", trimmed)
-    output.write("\n派> ")
+    output.write("\npi> ")
 
     isBusy = true
     assistantTextBuffer = ""
